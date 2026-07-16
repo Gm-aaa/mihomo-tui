@@ -1,11 +1,13 @@
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Margin, Rect};
+use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Row, Table, TableState};
@@ -21,7 +23,9 @@ use crate::api::Api;
 use crate::components::{Component, ComponentId};
 use crate::models::Connection;
 use crate::models::sort::SortDir;
-use crate::store::connections::{CONNECTION_COLS, Connections, SourceIpAliasTextResolver};
+use crate::store::connections::{
+    ALIVE_COLUMN_INDEX, CONNECTION_COLS, Connections, SourceIpAliasTextResolver,
+};
 use crate::store::connections_setting::ConnectionsSetting;
 use crate::utils::columns::{TextResolver, filter_placeholder};
 use crate::utils::symbols::{arrow, triangle};
@@ -30,6 +34,8 @@ use crate::widgets::scrollable_navigator::ScrollableNavigator;
 use crate::widgets::shortcut::{Fragment, Shortcut};
 
 const ROW_HEIGHT: usize = 1;
+const COLUMN_SPACING: u16 = 2;
+const TABLE_FLEX: Flex = Flex::Start;
 
 pub struct ConnectionsComponent {
     token: CancellationToken,
@@ -39,6 +45,7 @@ pub struct ConnectionsComponent {
     store: Arc<Connections>,
     navigator: ScrollableNavigator,
     table_state: TableState,
+    pending_column_width_deltas: HashMap<usize, i16>,
 
     live_mode: Arc<AtomicBool>,
     live_throbber: ThrobberState,
@@ -59,6 +66,7 @@ impl ConnectionsComponent {
             store: Arc::new(Connections::new(store_capacity)),
             navigator: Default::default(),
             table_state: Default::default(),
+            pending_column_width_deltas: Default::default(),
             live_mode: Arc::new(AtomicBool::new(true)),
             live_throbber: Default::default(),
             capture_mode: Default::default(),
@@ -190,10 +198,13 @@ impl ConnectionsComponent {
                     .height(ROW_HEIGHT as u16)
                 })
                 .collect();
-        let table = Table::new(rows, self.table_constraints(&setting))
+        let mut constraints = self.table_constraints(&setting);
+        self.apply_pending_column_width_deltas(&mut constraints, &setting, block.inner(area));
+        let table = Table::new(rows, constraints)
             .block(block)
             .header(header)
-            .column_spacing(2)
+            .flex(TABLE_FLEX)
+            .column_spacing(COLUMN_SPACING)
             .row_highlight_style(selected_row_style);
 
         frame.render_stateful_widget(table, area, &mut self.table_state);
@@ -205,11 +216,16 @@ impl ConnectionsComponent {
             .columns
             .iter()
             .filter_map(|&index| {
-                if index == 0 && hidden_alive {
-                    Some(Constraint::Length(0))
-                } else {
-                    Some(CONNECTION_COLS.get(index)?.constraint)
+                if index == ALIVE_COLUMN_INDEX && hidden_alive {
+                    return Some(Constraint::Length(0));
                 }
+                // Looking up the definition also filters invalid column indices
+                let default = CONNECTION_COLS.get(index)?.constraint;
+                let constraint = match setting.column_widths.get(&index) {
+                    Some(&width) => Constraint::Length(width),
+                    None => default,
+                };
+                Some(constraint)
             })
             .collect();
 
@@ -226,6 +242,137 @@ impl ConnectionsComponent {
         constraints
     }
 
+    fn apply_pending_column_width_deltas(
+        &mut self,
+        constraints: &mut [Constraint],
+        setting: &ConnectionsSetting,
+        area: Rect,
+    ) {
+        let Some(updates) = self.resolve_pending_column_widths(setting, constraints, area) else {
+            return;
+        };
+
+        for &(_, visible_index, width) in &updates {
+            constraints[visible_index] = Constraint::Length(width);
+        }
+        ConnectionsSetting::update(|setting| {
+            for &(index, _, width) in &updates {
+                setting.column_widths.insert(index, width);
+            }
+        });
+        self.notify_connections_setting_changed();
+    }
+
+    /// Resolves pending column-width deltas into updates for the current layout.
+    ///
+    /// # Arguments
+    ///
+    /// * `setting` - The current connections setting.
+    /// * `constraints` - The current table column constraints.
+    /// * `area` - The inner area of the connections table.
+    ///
+    /// # Returns
+    ///
+    /// * `Option<Vec<(usize, usize, u16)>>` - The applicable column-width updates, or `None` if no
+    ///   pending delta can be applied. Each tuple contains, in order:
+    ///   1. The stable column index into [`CONNECTION_COLS`].
+    ///   2. The visible column index in the current table.
+    ///   3. The new column width.
+    fn resolve_pending_column_widths(
+        &mut self,
+        setting: &ConnectionsSetting,
+        constraints: &[Constraint],
+        area: Rect,
+    ) -> Option<Vec<(usize, usize, u16)>> {
+        let pending = std::mem::take(&mut self.pending_column_width_deltas);
+        if pending.is_empty() {
+            return None;
+        }
+
+        let rendered_areas = Layout::horizontal(constraints.iter().copied())
+            .flex(TABLE_FLEX)
+            .spacing(COLUMN_SPACING)
+            .split(area);
+
+        let updates = pending
+            .into_iter()
+            .filter(|(_, delta)| *delta != 0)
+            .filter_map(|(index, delta)| {
+                let visible_index = setting.columns.iter().position(|&col| col == index)?;
+                let rendered_width = rendered_areas.get(visible_index)?.width;
+                let current = setting.column_widths.get(&index).copied().unwrap_or(rendered_width);
+                let next = current.saturating_add_signed(delta).max(1);
+                (next != current).then_some((index, visible_index, next))
+            })
+            .collect::<Vec<_>>();
+
+        (!updates.is_empty()).then_some(updates)
+    }
+
+    fn queue_column_width_delta(&mut self, index: usize, delta: i16) {
+        if delta == 0 {
+            return;
+        }
+
+        match self.pending_column_width_deltas.entry(index) {
+            Entry::Occupied(mut entry) => {
+                let next = entry.get().saturating_add(delta);
+                if next == 0 {
+                    entry.remove();
+                } else {
+                    *entry.get_mut() = next;
+                }
+            }
+            Entry::Vacant(entry) => _ = entry.insert(delta),
+        }
+    }
+
+    /// Gets the selected column's stable index.
+    ///
+    /// The sort column is temporarily used as the selection.
+    fn selected_column_index(setting: &ConnectionsSetting) -> Option<usize> {
+        let visible_index = setting.query_state.sort?.col;
+        setting.columns.get(visible_index).copied().filter(|&index| index != ALIVE_COLUMN_INDEX)
+    }
+
+    fn adjust_column_width(&mut self, delta: i16) {
+        let setting = ConnectionsSetting::snapshot();
+        let Some(index) = Self::selected_column_index(&setting) else {
+            return;
+        };
+
+        if let Some(&current) = setting.column_widths.get(&index) {
+            let pending = self.pending_column_width_deltas.remove(&index).unwrap_or_default();
+            let next = current.saturating_add_signed(pending.saturating_add(delta)).max(1);
+            if next == current {
+                return;
+            }
+
+            ConnectionsSetting::update(|setting| {
+                setting.column_widths.insert(index, next);
+            });
+            self.notify_connections_setting_changed();
+        } else {
+            self.queue_column_width_delta(index, delta);
+        }
+    }
+
+    fn reset_column_width(&mut self) {
+        let setting = ConnectionsSetting::snapshot();
+        let Some(index) = Self::selected_column_index(&setting) else {
+            return;
+        };
+        self.pending_column_width_deltas.remove(&index);
+        if !setting.column_widths.contains_key(&index) {
+            return;
+        }
+
+        ConnectionsSetting::update(|setting| {
+            setting.column_widths.remove(&index);
+        });
+        self.notify_connections_setting_changed();
+    }
+
     fn live_mode(&mut self, live_mode: bool) {
         self.live_mode.store(live_mode, Ordering::Relaxed);
         if live_mode {
@@ -239,6 +386,10 @@ impl ConnectionsComponent {
         if !self.live_mode.load(Ordering::Relaxed) {
             self.store.compute_view();
         }
+        self.notify_connections_setting_changed();
+    }
+
+    fn notify_connections_setting_changed(&self) {
         if let Some(tx) = &self.action_tx {
             let _ = tx.send(Action::ConnectionsSettingChanged);
         }
@@ -309,6 +460,10 @@ impl Component for ConnectionsComponent {
                 Fragment::raw(" sort "),
                 Fragment::hl("r"),
             ]),
+            Shortcut::new(vec![Fragment::hl("-/+"), Fragment::raw(" width")])
+                .compact(vec![Fragment::hl("-/+"), Fragment::raw(" w")]),
+            Shortcut::new(vec![Fragment::hl("Del"), Fragment::raw(" reset")])
+                .compact(vec![Fragment::hl("Del"), Fragment::raw(" rst")]),
             Shortcut::new(vec![
                 Fragment::hl("t"),
                 Fragment::raw("/"),
@@ -362,6 +517,18 @@ impl Component for ConnectionsComponent {
                 ConnectionsSetting::update(|setting| setting.query_state.sort_rev());
                 self.handle_query_state_changed();
             }
+            KeyCode::Char('-') if key.modifiers == KeyModifiers::NONE => {
+                self.adjust_column_width(-1);
+            }
+            KeyCode::Char('=') if key.modifiers == KeyModifiers::NONE => {
+                self.adjust_column_width(1);
+            }
+            KeyCode::Char('+')
+                if key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT =>
+            {
+                self.adjust_column_width(1);
+            }
+            KeyCode::Delete if key.modifiers == KeyModifiers::NONE => self.reset_column_width(),
             KeyCode::Char('t') => {
                 let action = self
                     .navigator
@@ -441,5 +608,84 @@ impl Component for ConnectionsComponent {
         self.navigator.render(frame, area.inner(Margin::new(0, 1)));
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::query::QueryState;
+
+    fn connection_col_index(id: &str) -> usize {
+        CONNECTION_COLS
+            .iter()
+            .position(|def| def.col.id == id)
+            .unwrap_or_else(|| panic!("connection column {id:?} should exist"))
+    }
+
+    fn component() -> ConnectionsComponent {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        ConnectionsComponent::new(Arc::new(AsyncMutex::new(rx)), NonZeroUsize::new(1).unwrap())
+    }
+
+    fn setting() -> ConnectionsSetting {
+        let columns =
+            vec![ALIVE_COLUMN_INDEX, connection_col_index("host"), connection_col_index("rule")];
+        ConnectionsSetting {
+            query_state: QueryState { pattern: None, sort: None, max_cols: columns.len() },
+            columns,
+            column_widths: HashMap::new(),
+            source_ip_alias: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn pending_width_deltas_accumulate_and_cancel_out() {
+        let mut component = component();
+        let host = connection_col_index("host");
+
+        component.queue_column_width_delta(host, 1);
+        component.queue_column_width_delta(host, 1);
+        component.queue_column_width_delta(host, -1);
+        assert_eq!(component.pending_column_width_deltas.get(&host), Some(&1));
+
+        component.queue_column_width_delta(host, -1);
+        assert!(!component.pending_column_width_deltas.contains_key(&host));
+    }
+
+    #[test]
+    fn pending_width_delta_prefers_latest_fixed_width() {
+        let mut component = component();
+        let mut setting = setting();
+        let host = connection_col_index("host");
+        component.queue_column_width_delta(host, -3);
+        setting.column_widths.insert(host, 28);
+        let constraints = component.table_constraints(&setting);
+
+        assert_eq!(
+            component.resolve_pending_column_widths(&setting, &constraints, Rect::default()),
+            Some(vec![(host, 1, 25)])
+        );
+    }
+
+    #[test]
+    fn pending_width_deltas_use_current_layout_and_ignore_invisible_columns() {
+        let mut component = component();
+        let setting = setting();
+        let constraints = component.table_constraints(&setting);
+        let area = Rect::new(0, 0, 80, 1);
+        let rendered = Layout::horizontal(constraints.iter().copied())
+            .flex(TABLE_FLEX)
+            .spacing(COLUMN_SPACING)
+            .split(area);
+        let host = connection_col_index("host");
+        component.queue_column_width_delta(host, 2);
+        component.queue_column_width_delta(connection_col_index("process"), 1);
+
+        assert_eq!(
+            component.resolve_pending_column_widths(&setting, &constraints, area),
+            Some(vec![(host, 1, rendered[1].width + 2)])
+        );
+        assert!(component.pending_column_width_deltas.is_empty());
     }
 }
